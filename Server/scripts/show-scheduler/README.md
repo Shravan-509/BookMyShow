@@ -273,20 +273,49 @@ Run every day at 01:00:
 
 Do not commit `show_scheduler.log`.
 
-## Recommended backend protection
+## Deploying physical Show slot uniqueness
 
-For strong idempotency in the Screen-aware model, prefer a unique MongoDB index
-for:
+The Show schema declares the partial unique index with `autoIndex: false` on
+that model. Deploy the API and scheduler conflict handling before the explicit
+index build. The safeguard becomes active only once the database has the index.
+Use `YYYY-MM-DD` or a UTC-midnight representation of the same calendar day
+and `HH:mm` for Show writes. The scheduler counts HTTP 409 with
+`SHOW_SLOT_OCCUPIED` as occupied. Other conflicts remain failures.
+
+1. On staging, check that every stored date is a BSON Date at UTC midnight,
+   every time matches `^([01][0-9]|2[0-3]):[0-5][0-9]$`, and all non-null
+   Screen values are ObjectIds referencing Screens owned by the Show's Theatre.
+   Group physical Shows by Screen, date, and time and investigate groups with
+   count greater than one. Repeat grouping by canonical values if any fields
+   are noncanonical. Resolve data issues separately with booking history intact.
+2. Install the index below on staging. With an isolated transaction-capable
+   database, test simultaneous creates for the same slot with different Movies,
+   edits into occupied slots, distinct Screens and start times, and multiple
+   legacy Shows with absent or null Screens. Check that only one contender
+   commits and that rejected creates leave no ShowSeat inventory.
+3. Pause all production Show writers, including admin/partner writes, scheduler
+   jobs, and backfills. Repeat the prechecks on production while paused.
+   After approval, run the explicit build in the intended database.
 
 ```js
-showSchema.index(
-  { screen: 1, date: 1, time: 1 },
-  { unique: true }
-)
+db.shows.createIndex({ screen: 1, date: 1, time: 1 }, {
+  name: "uniq_physical_show_slot",
+  unique: true,
+  partialFilterExpression: { screen: { $type: "objectId" } }
+})
+db.shows.getIndexes()
 ```
 
-Do this only after checking existing data. Legacy Shows without `screen` still
-need conservative Theatre-level handling in the scheduler.
+4. Verify the name, key order, unique flag, and partial filter before resuming
+   writers. Monitor slot conflicts, transaction errors, and scheduler counts.
+   Verify conflict handling on staging or a designated controlled test slot.
+5. For rollback, pause Show writers again and explicitly run
+   `db.shows.dropIndex("uniq_physical_show_slot")` after approval. Keep
+   writers serialized once database enforcement is removed. Retain the date
+   and time validation and conflict handling across application rollbacks.
+
+The index excludes legacy Shows and checks exact start times. The scheduler
+continues to treat legacy Theatre slots conservatively.
 
 ## Suggested project location
 

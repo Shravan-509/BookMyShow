@@ -6,6 +6,7 @@ const showSeatService = require("../services/showSeatService");
 const showPricingService = require("../services/showPricingService");
 const showSeatRepository = require("../repositories/showSeatRepository");
 const AppError = require("../utils/AppError");
+const { canonicalShowDate, canonicalShowTime, mapShowSlotConflict } = require("../utils/showSlot");
 const { createShowCreationTiming, timeShowStage } = require("../utils/showCreationTiming");
 
 const withSession = (query, session) => (
@@ -62,6 +63,9 @@ const canManageTheatre = async (req, theatreId, { session = null } = {}) => {
 }
 
 const buildShowPayload = async (req, existingShow = {}, options = {}) => {
+    if (Object.keys(req.body).some((key) => key.startsWith("$") || key.includes("."))) {
+        throw new AppError("Show fields must be submitted directly", 400, "INVALID_SHOW_FIELDS");
+    }
     const targetTheatre = req.body.theatre || existingShow.theatre;
     const theatreChanged = req.body.theatre
         && existingShow.theatre
@@ -70,6 +74,12 @@ const buildShowPayload = async (req, existingShow = {}, options = {}) => {
         ...req.body,
         theatre: targetTheatre,
     };
+    if (Object.hasOwn(req.body, "date") || !existingShow.theatre) {
+        showPayload.date = canonicalShowDate(req.body.date);
+    }
+    if (Object.hasOwn(req.body, "time") || !existingShow.theatre) {
+        showPayload.time = canonicalShowTime(req.body.time);
+    }
 
     if (Object.prototype.hasOwnProperty.call(req.body, "ticketPricing")) {
         const ticketPricing = showPricingService.validateTicketPricing(req.body.ticketPricing);
@@ -89,6 +99,9 @@ const buildShowPayload = async (req, existingShow = {}, options = {}) => {
             showPayload.totalSeats = screen.capacity;
         } else {
             delete showPayload.screen;
+            if (theatreChanged && existingShow.screen) {
+                throw new AppError("A compatible screen is required when changing theatre for a screen-aware show", 400, "SCREEN_REQUIRED_FOR_THEATRE_CHANGE");
+            }
         }
     } else if (theatreChanged && existingShow.screen) {
         throw new AppError("A compatible screen is required when changing theatre for a screen-aware show", 400, "SCREEN_REQUIRED_FOR_THEATRE_CHANGE");
@@ -165,9 +178,9 @@ const addShow = async(req, res, next) => {
                 message: `${name} has been added`
             });
     } catch (error) {
-        failure = error;
+        failure = mapShowSlotConflict(error);
         res.status(400);
-        next(error);
+        next(failure);
     } finally {
         timing?.report(failure?.statusCode || res.statusCode, createdShow?._id);
     }
@@ -249,7 +262,7 @@ const updateShow = async(req, res, next) => {
         
     } catch (error) {
         res.status(400);
-        next(error);
+        next(mapShowSlotConflict(error));
     }
 };
 

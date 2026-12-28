@@ -189,6 +189,26 @@ class FakeApiClient:
 
 
 class SchedulerScreenTests(unittest.TestCase):
+    def test_only_show_slot_conflict_is_counted_as_occupied(self):
+        parse_response = show_scheduler.ApiClient._json
+        for code, expected_result in (("SHOW_SLOT_OCCUPIED", 0), ("DUPLICATE_RESOURCE", 1)):
+            with self.subTest(code=code):
+                class ConflictClient(FakeApiClient):
+                    def create_show(self, payload):
+                        response = FakeResponse({"code": code, "message": "Conflict"}, False, 409)
+                        response.url = "http://test/shows"
+                        return parse_response(
+                            self, response, recognize_slot_conflict=True,
+                        )
+
+                output = io.StringIO()
+                with patch.object(show_scheduler, "ApiClient", ConflictClient), redirect_stdout(output):
+                    self.assertEqual(show_scheduler.run(config(), apply=True, show_limit=None), expected_result)
+                self.assertIn("[1/1 100%]", output.getvalue())
+                self.assertIn(f"Failed:  {expected_result}", output.getvalue())
+                self.assertIn(f"Skipped - occupied: {1 - expected_result}", output.getvalue())
+                self.assertEqual("SKIPPED (OCCUPIED)" in output.getvalue(), expected_result == 0)
+
     def setUp(self):
         self.now = datetime(2026, 12, 28, 0, tzinfo=timezone.utc)
         clock = patch.object(show_scheduler, "current_time", return_value=self.now)

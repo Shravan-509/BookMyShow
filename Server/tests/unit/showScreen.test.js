@@ -148,7 +148,7 @@ describe("Show screen association", () => {
     expect(screenService.ensureActiveScreenForTheatre).not.toHaveBeenCalled();
     expect(showSeatService.initializeShowSeats).not.toHaveBeenCalled();
     expect(mongooseMock.startSession).not.toHaveBeenCalled();
-    expect(Show.lastPayload).toEqual(showPayload);
+    expect(Show.lastPayload).toEqual({ ...showPayload, date: new Date("2026-09-03T00:00:00Z") });
     expect(res.send).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 
@@ -243,6 +243,40 @@ describe("Show screen association", () => {
 
     expect(Show.lastPayload.totalSeats).toBe(250);
     expect(showSeatService.initializeShowSeats).toHaveBeenCalled();
+  });
+
+  test("a slot duplicate rejects the transaction and maps to an occupied conflict", async () => {
+    const duplicate = Object.assign(new Error("index: uniq_physical_show_slot dup key:"), { code: 11000 });
+    const { controller, session, showSeatService, Show } = loadController();
+    showSeatService.saveShowWithInventory.mockImplementation(async (show) => {
+      show.save.mockRejectedValue(duplicate);
+      await show.save({ session });
+    });
+    const res = createMockResponse();
+    const next = jest.fn();
+    await controller.addShow(request({ ...showPayload, screen: SCREEN_ID }), res, next);
+    await expect(session.withTransaction.mock.results[0].value).rejects.toBe(duplicate);
+    expect(Show.lastInstance.save).toHaveBeenCalled();
+    expect(showSeatService.initializeShowSeats).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409, code: "SHOW_SLOT_OCCUPIED" }));
+    expect(res.send).not.toHaveBeenCalled();
+  });
+
+  test.each(["uniq_physical_show_slot", "_id_"])("edit maps only the slot index conflict (%s)", async (index) => {
+    const duplicate = Object.assign(new Error(`index: ${index} dup key:`), { code: 11000 });
+    const { controller, Show } = loadController();
+    Show.findById.mockReturnValue(selectQuery({ theatre: THEATRE_ID, screen: SCREEN_ID }));
+    Show.findByIdAndUpdate.mockReturnValue({ populate: jest.fn().mockRejectedValue(duplicate) });
+    const next = jest.fn();
+    await controller.updateShow(
+      { ...request({ date: "2026-09-03T00:00:00Z", time: "09:05" }), params: { id: "show-1" } },
+      createMockResponse(), next
+    );
+    expect(Show.findByIdAndUpdate.mock.calls[0][1]).toMatchObject({
+      date: new Date("2026-09-03T00:00:00Z"), time: "09:05",
+    });
+    expect(next).toHaveBeenCalledWith(index === "_id_" ? duplicate
+      : expect.objectContaining({ statusCode: 409, code: "SHOW_SLOT_OCCUPIED" }));
   });
 
   test("a repeated transaction callback constructs and audits a fresh Show", async () => {

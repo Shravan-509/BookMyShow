@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Seat = require("./seatSchema");
+const { SHOW_SLOT_INDEX, SHOW_SLOT_KEY, canonicalShowDate, canonicalShowTime } = require("../utils/showSlot");
 
 const { SEAT_TYPES } = Seat;
 
@@ -18,10 +19,12 @@ const showSchema = new mongoose.Schema(
         },
         date: {
             type: Date,
+            set: canonicalShowDate,
             required: true
         },
         time: {
             type: String,
+            set: canonicalShowTime,
             required: true
         },
         movie: {
@@ -66,8 +69,14 @@ const showSchema = new mongoose.Schema(
             required: false
         }
     },
-    { timestamps: true }
+    { timestamps: true, autoIndex: false }
 );
+
+showSchema.index(SHOW_SLOT_KEY, {
+    name: SHOW_SLOT_INDEX,
+    unique: true,
+    partialFilterExpression: { screen: { $type: "objectId" } },
+});
 
 const Show = mongoose.model("shows", showSchema);
 module.exports = Show;

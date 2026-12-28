@@ -21,6 +21,34 @@ describe("showSchema ticketPricing", () => {
         expect(show.ticketPricing).toEqual({});
     });
 
+    test("physical uniqueness is partial, independent of movie and theatre, and opt-in for deployment", () => {
+        expect(Show.schema.options.autoIndex).toBe(false);
+        expect(Show.schema.indexes()).toEqual([
+            [{ screen: 1, date: 1, time: 1 }, expect.objectContaining({
+                name: "uniq_physical_show_slot",
+                unique: true,
+                partialFilterExpression: { screen: { $type: "objectId" } },
+            })],
+        ]);
+    });
+
+    test.each(["2026-09-03", "2026-09-03T00:00:00Z", "2026-09-03T00:00:00.000Z"])(
+        "normalizes %s to the same UTC-midnight key", async (date) => {
+            const show = buildShow({ date, time: "00:05" });
+            await show.validate();
+            expect(show.date.toISOString()).toBe("2026-09-03T00:00:00.000Z");
+            expect(show.time).toBe("00:05");
+        }
+    );
+
+    test.each([
+        { date: "2026-02-30" }, { date: "2026-09-03T00:00:00+05:30" },
+        { date: "2026-09-02T18:30:00.000Z" }, { time: "9:05" },
+        { time: "24:00" }, { time: "09:05:00" },
+    ])("rejects ambiguous or invalid slots %j", async (fields) => {
+        await expect(buildShow(fields).validate()).rejects.toThrow();
+    });
+
     test("Show with complete ticketPricing is valid", async () => {
         const show = buildShow({
             ticketPricing: {

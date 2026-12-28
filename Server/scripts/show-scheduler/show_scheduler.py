@@ -127,6 +127,10 @@ class ScreenContext:
     error: str | None = None
 
 
+class ShowSlotOccupied(RuntimeError):
+    pass
+
+
 class ApiClient:
     def __init__(self, config: dict[str, Any]):
         self.config = config
@@ -139,7 +143,7 @@ class ApiClient:
         path = self.endpoints[endpoint_name].format(**kwargs)
         return f"{self.base_url}/{path.lstrip('/')}"
 
-    def _json(self, response: requests.Response) -> Any:
+    def _json(self, response: requests.Response, *, recognize_slot_conflict: bool = False) -> Any:
         try:
             body = response.json()
         except ValueError as exc:
@@ -149,6 +153,9 @@ class ApiClient:
             ) from exc
 
         if not response.ok:
+            if (recognize_slot_conflict and response.status_code == 409
+                    and isinstance(body, dict) and body.get("code") == "SHOW_SLOT_OCCUPIED"):
+                raise ShowSlotOccupied("Physical Show slot is already occupied")
             msg = body.get("message") if isinstance(body, dict) else str(body)
             raise RuntimeError(
                 f"{response.request.method} {response.url} failed "
@@ -340,7 +347,7 @@ class ApiClient:
             json=payload,
             timeout=self.timeout,
         )
-        return self._json(response)
+        return self._json(response, recognize_slot_conflict=True)
 
 
 def load_json(path: str | Path) -> Any:
@@ -1347,6 +1354,7 @@ def run(config: dict[str, Any], apply: bool, show_limit: int | None) -> int:
     created = 0
     failures = 0
     expired_during_apply = 0
+    occupied_during_apply = 0
     theatre_timezone = schedule_timezone(config)
     candidates = [item for item in plan if item.get("action") == "create"]
     print(f"\nApplying schedule: {len(candidates)} creation candidates")
@@ -1365,6 +1373,9 @@ def run(config: dict[str, Any], apply: bool, show_limit: int | None) -> int:
                 client.create_show(payload)
                 created += 1
                 result = "CREATED"
+            except ShowSlotOccupied:
+                occupied_during_apply += 1
+                result = "SKIPPED (OCCUPIED)"
             except Exception as exc:
                 failures += 1
                 result = "FAILED"
@@ -1382,13 +1393,14 @@ def run(config: dict[str, Any], apply: bool, show_limit: int | None) -> int:
             f"[{processed}/{len(candidates)} {processed / len(candidates):.0%}] "
             f"{item['theatreName']} / {item['screenName']} | {payload['date']} {payload['time']} | "
             f"Expected ShowSeats: {item['screenCapacity']} | {result} | Request: {request_duration} | "
-            f"Created: {created} | Skipped: {expired_during_apply} | Failed: {failures} | "
+            f"Created: {created} | Skipped: {expired_during_apply + occupied_during_apply} | Failed: {failures} | "
             f"Elapsed: {monotonic() - started:.2f}s | Avg request: {average_display} | ETA: {eta}",
             flush=True,
         )
 
     print(f"\nCreated: {created}")
     print(f"Failed:  {failures}")
+    print(f"Skipped - occupied: {summary['skipped_occupied'] + occupied_during_apply}")
     print(f"Skipped - PAST_SHOWTIME: {summary['skipped_past_showtime'] + expired_during_apply}")
     print(f"Apply elapsed: {monotonic() - started:.2f}s")
     return 1 if failures else 0
