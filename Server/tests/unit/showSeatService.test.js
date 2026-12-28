@@ -367,6 +367,51 @@ describe("showSeatService", () => {
         );
     });
 
+    test("fresh creation reads the layout once and verifies inventory on every attempt", async () => {
+        const context = loadService();
+        const { service, screenRepository, seatRepository, showSeatRepository } = context;
+        setupReadyAudit(context);
+        const session = { inTransaction: () => true };
+        const options = { session };
+        const timing = { time: jest.fn((stage, work) => work()) };
+        for (const replacementType of ["STANDARD", "PREMIUM"]) {
+            seatRepository.findByScreen.mockResolvedValueOnce([
+                ...completeSeats().slice(0, 2), seat({ seatType: replacementType }),
+            ]);
+            showSeatRepository.countByShow.mockResolvedValueOnce(0).mockResolvedValueOnce(3);
+            const fresh = show({ totalSeats: 3, save: jest.fn() });
+            const result = await service.saveShowWithInventory(fresh, session, timing);
+            expect(result.initialized).toBe(true);
+            expect(fresh.save).toHaveBeenCalledWith(options);
+            expect(showSeatRepository.insertMany).toHaveBeenLastCalledWith([
+                expect.objectContaining({ seatNumber: "A1", row: "A", column: 1, seatType: replacementType }),
+                expect.objectContaining({ seatNumber: "A2", seatType: "PREMIUM" }),
+                expect.objectContaining({ seatNumber: "B1", seatType: "RECLINER" }),
+            ], options);
+        }
+        expect(seatRepository.findByScreen).toHaveBeenCalledTimes(2);
+        expect(screenRepository.findById).toHaveBeenCalledTimes(2);
+        expect(showSeatRepository.countByShow).toHaveBeenCalledTimes(4);
+        expect(timing.time.mock.calls.map(([stage]) => stage)).not.toContain("initializationAudit");
+    });
+
+    test.each(["incomplete", "inactive", "changed screen", "changed capacity"])(
+        "fresh creation rejects %s before inserting inventory", async (scenario) => {
+            const context = loadService();
+            const { service, showSeatRepository } = context;
+            setupReadyAudit(context, {
+                screen: screen({ isActive: scenario !== "inactive" }),
+                seats: scenario === "incomplete" ? [seat()] : completeSeats(),
+            });
+            const fresh = show({ totalSeats: 3, save: jest.fn(() => {
+                if (scenario === "changed screen") fresh.screen = "different-screen";
+                if (scenario === "changed capacity") fresh.totalSeats = 4;
+            }) });
+            await expect(service.saveShowWithInventory(fresh, { inTransaction: () => true })).rejects.toThrow();
+            expect(showSeatRepository.insertMany).not.toHaveBeenCalled();
+        }
+    );
+
     test("second initialization returns ALREADY_INITIALIZED without inserting", async () => {
         const context = loadService();
         const { service, showSeatRepository } = context;

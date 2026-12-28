@@ -881,10 +881,7 @@ const buildShowSeatPayloads = (auditResult) => {
     });
 };
 
-const initializeShowSeats = async (show, options = {}, timing) => {
-    const auditResult = await timeShowStage(timing, "initializationAudit",
-        () => auditShowSeatInitialization(show, options));
-
+const persistAuditedShowSeats = async (show, auditResult, options, timing) => {
     if (auditResult.classification !== SHOW_SEAT_AUDIT_CLASSIFICATION.READY) {
         return {
             ...auditResult,
@@ -930,6 +927,53 @@ const initializeShowSeats = async (show, options = {}, timing) => {
         insertedCount: payloads.length,
         persistedCount,
     };
+};
+
+const initializeShowSeats = async (show, options = {}, timing) => {
+    const auditResult = await timeShowStage(timing, "initializationAudit",
+        () => auditShowSeatInitialization(show, options));
+    return persistAuditedShowSeats(show, auditResult, options, timing);
+};
+
+const assertScreenLayoutReady = (auditResult) => {
+    const classification = auditResult.classification;
+    const classifications = SHOW_SEAT_AUDIT_CLASSIFICATION;
+
+    if (classification === classifications.READY) {
+        return auditResult;
+    }
+
+    if (classification === classifications.NO_ACTIVE_SEATS) {
+        throw new AppError("Screen has no active Seats", 409, "SCREEN_HAS_NO_ACTIVE_SEATS");
+    }
+
+    if (classification === classifications.INCOMPLETE_SCREEN_LAYOUT) {
+        throw new AppError("Screen Seat layout is incomplete", 409, "SCREEN_LAYOUT_INCOMPLETE");
+    }
+
+    if (classification === classifications.ALREADY_INITIALIZED) {
+        throw new AppError("ShowSeat inventory already exists for this Show", 409, "SHOWSEAT_ALREADY_INITIALIZED");
+    }
+
+    throw new AppError("ShowSeat inventory could not be initialized", 500, "SHOWSEAT_INITIALIZATION_FAILED");
+};
+
+const saveShowWithInventory = async (show, session, timing) => {
+    if (!session?.inTransaction()) {
+        throw new AppError("Show inventory creation requires an active transaction", 500, "SHOW_TRANSACTION_REQUIRED");
+    }
+
+    const options = { session };
+    const auditResult = await timeShowStage(timing, "layoutPreflight",
+        () => auditShowSeatInitialization(show, options));
+    assertScreenLayoutReady(auditResult);
+    await timeShowStage(timing, "showSave", () => show.save(options));
+
+    if (asIdString(show) !== auditResult.showId || asIdString(show.screen) !== auditResult.screenId
+        || show.totalSeats !== auditResult.screenCapacity || show.bookedSeats.length !== 0) {
+        throw new AppError("Show changed after layout validation", 500, "SHOWSEAT_INITIALIZATION_FAILED");
+    }
+    return persistAuditedShowSeats(show, auditResult, options, timing);
 };
 
 const getShowSeatAvailability = async (showId) => {
@@ -993,6 +1037,7 @@ module.exports = {
     normalizeSeatSelection,
     refreshSeatLock,
     releaseSeatLock,
+    saveShowWithInventory,
     validateLockedBookingSeatSelection,
     validateBookingSeatSelection,
 };

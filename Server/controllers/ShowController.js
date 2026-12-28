@@ -103,30 +103,6 @@ const screenChanged = (incomingScreen, existingScreen) => {
     return String(nextScreen || "") !== String(currentScreen || "");
 };
 
-const assertScreenLayoutReady = async (show, options = {}) => {
-    const auditResult = await showSeatService.auditShowSeatInitialization(show, options);
-    const classification = auditResult.classification;
-    const classifications = showSeatService.SHOW_SEAT_AUDIT_CLASSIFICATION;
-
-    if (classification === classifications.READY) {
-        return auditResult;
-    }
-
-    if (classification === classifications.NO_ACTIVE_SEATS) {
-        throw new AppError("Screen has no active Seats", 409, "SCREEN_HAS_NO_ACTIVE_SEATS");
-    }
-
-    if (classification === classifications.INCOMPLETE_SCREEN_LAYOUT) {
-        throw new AppError("Screen Seat layout is incomplete", 409, "SCREEN_LAYOUT_INCOMPLETE");
-    }
-
-    if (classification === classifications.ALREADY_INITIALIZED) {
-        throw new AppError("ShowSeat inventory already exists for this Show", 409, "SHOWSEAT_ALREADY_INITIALIZED");
-    }
-
-    throw new AppError("ShowSeat inventory could not be initialized", 500, "SHOWSEAT_INITIALIZATION_FAILED");
-};
-
 const initializeScreenAwareShow = async (req, showPayload, timing) => (
     runInTransaction(async (session) => {
         const transactionPayload = await timeShowStage(timing, "screenAndTheatreValidation",
@@ -137,10 +113,7 @@ const initializeScreenAwareShow = async (req, showPayload, timing) => (
             bookedSeats: [],
         });
 
-        await timeShowStage(timing, "layoutPreflight", () => assertScreenLayoutReady(show, { session }));
-        await timeShowStage(timing, "showSave", () => show.save({ session }));
-
-        const initializationResult = await showSeatService.initializeShowSeats(show, { session }, timing);
+        const initializationResult = await showSeatService.saveShowWithInventory(show, session, timing);
         if (!initializationResult.initialized) {
             throw new AppError(
                 "ShowSeat inventory could not be initialized",

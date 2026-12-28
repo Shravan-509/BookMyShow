@@ -100,6 +100,19 @@ const loadController = ({
     deleteByShow: jest.fn().mockResolvedValue({ deletedCount: existingShowSeatCount }),
   };
 
+  showSeatService.saveShowWithInventory = jest.fn(async (show, session, timing) => {
+    const { timeShowStage } = require("../../utils/showCreationTiming");
+    const result = await timeShowStage(timing, "layoutPreflight",
+      () => showSeatService.auditShowSeatInitialization(show, { session }));
+    if (result.classification !== "READY") {
+      const code = result.classification === "NO_ACTIVE_SEATS"
+        ? "SCREEN_HAS_NO_ACTIVE_SEATS" : "SCREEN_LAYOUT_INCOMPLETE";
+      throw new AppError("Screen layout rejected", 409, code);
+    }
+    await timeShowStage(timing, "showSave", () => show.save({ session }));
+    return showSeatService.initializeShowSeats(show, { session }, timing);
+  });
+
   jest.doMock("mongoose", () => mongooseMock);
   jest.doMock("../../models/showSchema", () => Show);
   jest.doMock("../../models/theatreSchema", () => Theatre);
@@ -232,6 +245,22 @@ describe("Show screen association", () => {
     expect(showSeatService.initializeShowSeats).toHaveBeenCalled();
   });
 
+  test("a repeated transaction callback constructs and audits a fresh Show", async () => {
+    const { controller, session, showSeatService } = loadController();
+    session.withTransaction.mockImplementation(async (callback) => {
+      await callback();
+      await callback();
+    });
+
+    await controller.addShow(request({ ...showPayload, screen: SCREEN_ID }), createMockResponse(), jest.fn());
+
+    expect(showSeatService.auditShowSeatInitialization).toHaveBeenCalledTimes(2);
+    const [[first, firstOptions], [second, secondOptions]] = showSeatService.auditShowSeatInitialization.mock.calls;
+    expect(first).not.toBe(second);
+    expect(firstOptions.session).toBe(session);
+    expect(secondOptions.session).toBe(session);
+  });
+
   test("invalid or cross-Theatre Screen rejects Show creation", async () => {
     const screenError = new AppError("Screen must belong to the selected theatre", 400, "SCREEN_THEATRE_MISMATCH");
     const { controller, Show } = loadController({ screenError });
@@ -292,6 +321,19 @@ describe("Show screen association", () => {
       statusCode: 500,
       code: "SHOWSEAT_INITIALIZATION_FAILED",
     }));
+  });
+
+  test("a final inventory count mismatch rejects the transaction callback", async () => {
+    const { controller, session } = loadController({
+      initializeResult: { initialized: false, persistedCount: 249 },
+    });
+    const res = createMockResponse();
+    const next = jest.fn();
+    await controller.addShow(request({ ...showPayload, screen: SCREEN_ID }), res, next);
+    await expect(session.withTransaction.mock.results[0].value).rejects.toMatchObject({
+      code: "SHOWSEAT_INITIALIZATION_FAILED",
+    });
+    expect(res.send).not.toHaveBeenCalled();
   });
 
   test.each([true, false])("enabled creation timing preserves the outcome (initialized=%s)", async (initialized) => {
