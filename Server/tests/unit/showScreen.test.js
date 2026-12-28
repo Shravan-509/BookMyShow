@@ -206,7 +206,7 @@ describe("Show screen association", () => {
     expect(showSeatService.initializeShowSeats).toHaveBeenCalledWith(expect.objectContaining({
       _id: "show-1",
       screen: SCREEN_ID,
-    }), { session });
+    }), { session }, undefined);
     expect(res.send).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
   });
 
@@ -292,6 +292,41 @@ describe("Show screen association", () => {
       statusCode: 500,
       code: "SHOWSEAT_INITIALIZATION_FAILED",
     }));
+  });
+
+  test.each([true, false])("enabled creation timing preserves the outcome (initialized=%s)", async (initialized) => {
+    const env = jest.replaceProperty(process, "env", { ...process.env, SHOW_CREATION_TIMING: "true" });
+    const log = jest.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const { controller, session } = loadController({
+        initializeResult: { initialized, persistedCount: initialized ? 250 : 0 },
+      });
+      const res = createMockResponse();
+      const next = jest.fn();
+      await controller.addShow({ ...request({ ...showPayload, screen: SCREEN_ID }), id: "req-1" }, res, next);
+      expect(session.withTransaction).toHaveBeenCalledTimes(1);
+      expect(session.endSession).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({
+        event: "show_creation_timing",
+        requestId: "req-1",
+        transactionCallbackAttempts: 1,
+        stagesMs: {
+          withTransaction: expect.any(Number),
+          transactionCallbacks: expect.any(Number),
+          showSave: expect.any(Number),
+        },
+      });
+      if (initialized) {
+        expect(res.send).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
+        expect(next).not.toHaveBeenCalled();
+      } else {
+        expect(next).toHaveBeenCalledWith(expect.objectContaining({ code: "SHOWSEAT_INITIALIZATION_FAILED" }));
+      }
+    } finally {
+      log.mockRestore();
+      env.restore();
+    }
   });
 
   test("transaction support failure returns a clear operational error", async () => {

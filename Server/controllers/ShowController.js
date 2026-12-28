@@ -6,6 +6,7 @@ const showSeatService = require("../services/showSeatService");
 const showPricingService = require("../services/showPricingService");
 const showSeatRepository = require("../repositories/showSeatRepository");
 const AppError = require("../utils/AppError");
+const { createShowCreationTiming, timeShowStage } = require("../utils/showCreationTiming");
 
 const withSession = (query, session) => (
     session && typeof query.session === "function" ? query.session(session) : query
@@ -19,14 +20,15 @@ const isTransactionSupportError = (error) => {
         || message.includes("transaction not supported");
 };
 
-const runInTransaction = async (work) => {
+const runInTransaction = async (work, timing) => {
     const session = await mongoose.startSession();
 
     try {
         let result;
-        await session.withTransaction(async () => {
-            result = await work(session);
-        });
+        await timeShowStage(timing, "withTransaction", () => session.withTransaction(async () => {
+            timing?.attempt();
+            result = await timeShowStage(timing, "transactionCallbacks", () => work(session));
+        }));
         return result;
     } catch (error) {
         if (!error?.isOperational && isTransactionSupportError(error)) {
@@ -125,19 +127,20 @@ const assertScreenLayoutReady = async (show, options = {}) => {
     throw new AppError("ShowSeat inventory could not be initialized", 500, "SHOWSEAT_INITIALIZATION_FAILED");
 };
 
-const initializeScreenAwareShow = async (req, showPayload) => (
+const initializeScreenAwareShow = async (req, showPayload, timing) => (
     runInTransaction(async (session) => {
-        const transactionPayload = await buildShowPayload(req, {}, { session });
+        const transactionPayload = await timeShowStage(timing, "screenAndTheatreValidation",
+            () => buildShowPayload(req, {}, { session }));
         const show = new Show({
             ...showPayload,
             ...transactionPayload,
             bookedSeats: [],
         });
 
-        await assertScreenLayoutReady(show, { session });
-        await show.save({ session });
+        await timeShowStage(timing, "layoutPreflight", () => assertScreenLayoutReady(show, { session }));
+        await timeShowStage(timing, "showSave", () => show.save({ session }));
 
-        const initializationResult = await showSeatService.initializeShowSeats(show, { session });
+        const initializationResult = await showSeatService.initializeShowSeats(show, { session }, timing);
         if (!initializationResult.initialized) {
             throw new AppError(
                 "ShowSeat inventory could not be initialized",
@@ -155,13 +158,16 @@ const initializeScreenAwareShow = async (req, showPayload) => (
         }
 
         return show;
-    })
+    }, timing)
 );
 
 const addShow = async(req, res, next) => {
+    const timing = createShowCreationTiming(req.id);
+    let createdShow;
+    let failure;
     try {
         const {name} = req?.body;
-        const access = await canManageTheatre(req, req.body.theatre)
+        const access = await timeShowStage(timing, "theatreAccess", () => canManageTheatre(req, req.body.theatre));
 
         if(!access.allowed)
         {
@@ -173,11 +179,12 @@ const addShow = async(req, res, next) => {
 
         const hasScreen = Boolean(req.body.screen);
         if (hasScreen) {
-            await initializeScreenAwareShow(req, req.body);
+            createdShow = await initializeScreenAwareShow(req, req.body, timing);
         } else {
             const showPayload = await buildShowPayload(req);
             const newShow = new Show(showPayload);
             await newShow.save();
+            createdShow = newShow;
         }
 
         return res.send({
@@ -185,8 +192,11 @@ const addShow = async(req, res, next) => {
                 message: `${name} has been added`
             });
     } catch (error) {
+        failure = error;
         res.status(400);
         next(error);
+    } finally {
+        timing?.report(failure?.statusCode || res.statusCode, createdShow?._id);
     }
 };
 

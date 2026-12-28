@@ -5,6 +5,7 @@ const showSeatRepository = require("../repositories/showSeatRepository");
 const Show = require("../models/showSchema");
 const ShowSeat = require("../models/showSeatSchema");
 const AppError = require("../utils/AppError");
+const { timeShowStage } = require("../utils/showCreationTiming");
 const {
     calculateShowSeatLockExpiresAt,
     generateShowSeatLockToken,
@@ -880,8 +881,9 @@ const buildShowSeatPayloads = (auditResult) => {
     });
 };
 
-const initializeShowSeats = async (show, options = {}) => {
-    const auditResult = await auditShowSeatInitialization(show, options);
+const initializeShowSeats = async (show, options = {}, timing) => {
+    const auditResult = await timeShowStage(timing, "initializationAudit",
+        () => auditShowSeatInitialization(show, options));
 
     if (auditResult.classification !== SHOW_SEAT_AUDIT_CLASSIFICATION.READY) {
         return {
@@ -891,10 +893,10 @@ const initializeShowSeats = async (show, options = {}) => {
         };
     }
 
-    const payloads = buildShowSeatPayloads(auditResult);
+    const payloads = await timeShowStage(timing, "showSeatPreparation", () => buildShowSeatPayloads(auditResult));
 
     try {
-        await showSeatRepository.insertMany(payloads, options);
+        await timeShowStage(timing, "showSeatInsertMany", () => showSeatRepository.insertMany(payloads, options));
     } catch (error) {
         return withClassification(auditResult, SHOW_SEAT_AUDIT_CLASSIFICATION.OTHER_ERROR, {
             initialized: false,
@@ -907,7 +909,8 @@ const initializeShowSeats = async (show, options = {}) => {
         });
     }
 
-    const persistedCount = await showSeatRepository.countByShow(show._id, options);
+    const persistedCount = await timeShowStage(timing, "showSeatCountVerification",
+        () => showSeatRepository.countByShow(show._id, options));
 
     if (persistedCount !== auditResult.expectedShowSeatCount) {
         return withClassification(auditResult, SHOW_SEAT_AUDIT_CLASSIFICATION.OTHER_ERROR, {
