@@ -164,6 +164,26 @@ describe("SeatLayout", () => {
     expect(screen.getByText("Recliner ₹500")).toBeInTheDocument();
   });
 
+  test("renders an active LOCKED ShowSeat as unavailable and non-selectable", async () => {
+    const onSeatSelect = vi.fn();
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SeatLayout
+        totalSeats={1}
+        bookedSeats={[]}
+        selectedSeats={[]}
+        onSeatSelect={onSeatSelect}
+        layoutStatus={SHOWSEAT_LAYOUT_STATUS.INITIALIZED}
+        showSeats={[{ ...physicalSeats[0], status: "LOCKED" }]}
+      />,
+    );
+
+    const lockedSeat = screen.getByRole("button", { name: "Seat A1, Standard, Unavailable" });
+    expect(lockedSeat).toBeDisabled();
+    await user.click(lockedSeat);
+    expect(onSeatSelect).not.toHaveBeenCalled();
+  });
+
   test("small physical layout remains centered and renderable", async () => {
     renderWithProviders(
       <SeatLayout

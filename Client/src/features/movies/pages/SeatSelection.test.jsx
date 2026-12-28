@@ -6,6 +6,9 @@ import {
   getShowByIdSuccess,
 } from "../../../redux/slices/showSlice";
 import {
+  acquireSeatLockFailure,
+  acquireSeatLockRequest,
+  acquireSeatLockSuccess,
   clearShowSeats,
   fetchShowSeatsFailure,
   fetchShowSeatsRequest,
@@ -58,7 +61,7 @@ vi.mock("../../../components/SeatLayout", () => ({
         <button
           key={seat.seatNumber}
           type="button"
-          disabled={seat.status === "BOOKED"}
+          disabled={seat.status === "BOOKED" || seat.status === "LOCKED"}
           onClick={() => onSeatSelect(seat.seatNumber)}
         >
           Seat {seat.seatNumber}
@@ -335,15 +338,16 @@ describe("SeatSelection ShowSeat integration", () => {
       expect(dispatchSpy).toHaveBeenCalledWith(fetchShowSeatsRequest({ showId: "show-1" }));
     });
 
-    store.dispatch(fetchShowSeatsSuccess({
-      showId: "show-1",
-      layoutStatus: "INITIALIZED",
-      seats: [],
-    }));
-
-    routeState.showId = "show-2";
-    rerender(<Booking />);
-    store.dispatch(getShowByIdSuccess(screenAwareShow({ _id: "show-2", screenId: "screen-2" })));
+    act(() => {
+      store.dispatch(fetchShowSeatsSuccess({
+        showId: "show-1",
+        layoutStatus: "INITIALIZED",
+        seats: [],
+      }));
+      routeState.showId = "show-2";
+      rerender(<Booking />);
+      store.dispatch(getShowByIdSuccess(screenAwareShow({ _id: "show-2", screenId: "screen-2" })));
+    });
 
     await waitFor(() => {
       expect(dispatchSpy).toHaveBeenCalledWith(fetchShowSeatsRequest({ showId: "show-2" }));
@@ -357,7 +361,7 @@ describe("SeatSelection ShowSeat integration", () => {
   });
 
   test("selected seats remain string labels and are passed unchanged to Checkout", async () => {
-    const { user, store } = renderSeatSelection(screenAwareShow());
+    const { user, store, dispatchSpy } = renderSeatSelection(screenAwareShow());
 
     act(() => {
       store.dispatch(fetchShowSeatsSuccess(initializedInventory));
@@ -374,6 +378,24 @@ describe("SeatSelection ShowSeat integration", () => {
 
     await user.click(screen.getAllByRole("button", { name: "Continue to Checkout" })[0]);
 
+    expect(dispatchSpy).toHaveBeenCalledWith(acquireSeatLockRequest({
+      showId: "show-1",
+      seats: ["A1", "A2"],
+    }));
+    expect(screen.queryByTestId("checkout-seats")).not.toBeInTheDocument();
+
+    act(() => {
+      store.dispatch(acquireSeatLockSuccess({
+        showId: "show-1",
+        seats: ["A1", "A2"],
+        lockToken: "server-token",
+        lockExpiresAt: new Date(Date.now() + 420_000).toISOString(),
+      }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Checkout").closest(".booking-progress-step")).toHaveClass("active");
+    });
     expect(screen.getByText("Showtime").closest(".booking-progress-step")).toHaveClass("complete");
     expect(screen.getByText("Seats").closest(".booking-progress-step")).toHaveClass("complete");
     expect(screen.getByText("Checkout").closest(".booking-progress-step")).toHaveClass("active");
@@ -383,6 +405,93 @@ describe("SeatSelection ShowSeat integration", () => {
     expect(screen.getByTestId("checkout-screen")).toHaveTextContent("Screen 1");
 
     await user.click(screen.getByRole("button", { name: "Edit Seats" }));
-    expect(screen.getByTestId("selected-seat-labels")).toHaveTextContent("A1,A2");
+    act(() => store.dispatch(fetchShowSeatsSuccess(initializedInventory)));
+    expect(await screen.findByTestId("selected-seat-labels")).toHaveTextContent("A1,A2");
+  });
+
+  test("seat clicks do not lock, and repeated desktop Continue is blocked while acquiring", async () => {
+    const { user, store, dispatchSpy } = renderSeatSelection(screenAwareShow());
+    act(() => store.dispatch(fetchShowSeatsSuccess(initializedInventory)));
+
+    await user.click(screen.getByRole("button", { name: "Seat A1" }));
+    expect(dispatchSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: acquireSeatLockRequest.type }));
+
+    const continueButton = screen.getByRole("button", { name: "Continue to Checkout" });
+    await user.click(continueButton);
+    await user.click(continueButton);
+
+    const acquireActions = dispatchSpy.mock.calls
+      .map(([action]) => action)
+      .filter((action) => action.type === acquireSeatLockRequest.type);
+    expect(acquireActions).toHaveLength(1);
+    expect(acquireActions[0].payload.seats).toEqual(["A1"]);
+    expect(typeof acquireActions[0].payload.seats[0]).toBe("string");
+    expect(screen.queryByTestId("checkout-seats")).not.toBeInTheDocument();
+  });
+
+  test("mobile Continue uses the same physical lock acquisition", async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
+    const { user, store, dispatchSpy } = renderSeatSelection(screenAwareShow());
+    act(() => store.dispatch(fetchShowSeatsSuccess(initializedInventory)));
+
+    await user.click(screen.getByRole("button", { name: "Seat A1" }));
+    await user.click(await screen.findByRole("button", { name: "Continue" }));
+
+    expect(dispatchSpy).toHaveBeenCalledWith(acquireSeatLockRequest({
+      showId: "show-1",
+      seats: ["A1"],
+    }));
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+  });
+
+  test("acquire conflict stays on selection, refreshes inventory, and preserves unaffected seats", async () => {
+    const { user, store, dispatchSpy } = renderSeatSelection(screenAwareShow());
+    act(() => store.dispatch(fetchShowSeatsSuccess(initializedInventory)));
+
+    await user.click(screen.getByRole("button", { name: "Seat A1" }));
+    await user.click(screen.getByRole("button", { name: "Seat A2" }));
+    await user.click(screen.getByRole("button", { name: "Continue to Checkout" }));
+
+    act(() => {
+      store.dispatch(acquireSeatLockFailure({
+        message: "Conflict",
+        code: "SEAT_LOCK_CONFLICT",
+        status: 409,
+      }));
+    });
+
+    await waitFor(() => {
+      expect(notify).toHaveBeenCalledWith(
+        "error",
+        "One or more selected seats are temporarily unavailable. Please choose different seats.",
+      );
+      expect(dispatchSpy).toHaveBeenCalledWith(fetchShowSeatsRequest({ showId: "show-1" }));
+    });
+    expect(screen.queryByTestId("checkout-seats")).not.toBeInTheDocument();
+
+    act(() => {
+      store.dispatch(fetchShowSeatsSuccess({
+        ...initializedInventory,
+        seats: initializedInventory.seats.map((seat) => (
+          seat.seatNumber === "A1" ? { ...seat, status: "LOCKED" } : seat
+        )),
+      }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("selected-seat-labels")).toHaveTextContent("A2");
+    });
+  });
+
+  test("legacy Show enters Checkout without acquiring a lock", async () => {
+    routeState.showId = "show-legacy";
+    const { user, dispatchSpy } = renderSeatSelection(legacyShow());
+
+    await user.click(screen.getByRole("button", { name: "Seat A1" }));
+    await user.click(screen.getByRole("button", { name: "Continue to Checkout" }));
+
+    expect(await screen.findByTestId("checkout-seats")).toHaveTextContent("A1");
+    expect(dispatchSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: acquireSeatLockRequest.type }));
   });
 });

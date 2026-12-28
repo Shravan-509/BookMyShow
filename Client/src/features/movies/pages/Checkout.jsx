@@ -10,6 +10,7 @@ import {
     MailOutlined,
     PhoneOutlined,
     SafetyCertificateOutlined,
+    ClockCircleOutlined,
     UserOutlined,
 } from '@ant-design/icons';
 import { 
@@ -18,6 +19,13 @@ import {
     createRazorpayOrderRequest, bookSeatsRequest, clearValidationResult, clearBookingData,
     selectBookingData, selectBookingError
 } from '../../../redux/slices/bookingSlice';
+import {
+    clearFrontendSeatLockState,
+    releaseSeatLockRequest,
+    selectShowSeatLock,
+    selectShowSeatReleaseError,
+    selectShowSeatReleaseLoading,
+} from '../../../redux/slices/showSeatSlice';
 import { useAuth } from '../../../hooks/useAuth';
 import { useNavigate } from 'react-router-dom';
 import { notify } from '../../../utils/notificationUtils';
@@ -29,6 +37,11 @@ import {
     formatCurrency,
 } from '../../../utils/ticketPricing';
 import BookingSummaryCard from '../../../components/booking/BookingSummaryCard';
+import {
+    formatSeatLockRemaining,
+    getSeatLockRemainingMs,
+    haveSameSeatLabels,
+} from '../../../utils/seatLock';
 const { Title ,Text, Paragraph } = Typography;
 
 const razorpayKey = import.meta.env.VITE_RAZORPAY_KEY_ID;
@@ -44,6 +57,9 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
     const paymentError = useSelector(selectPaymentError);
     const bookingData = useSelector(selectBookingData);
     const bookingError = useSelector(selectBookingError)
+    const seatLock = useSelector(selectShowSeatLock)
+    const releaseLoading = useSelector(selectShowSeatReleaseLoading)
+    const releaseError = useSelector(selectShowSeatReleaseError)
 
     /*
     * paymentStatus controls what the user sees.
@@ -69,6 +85,10 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
     const [deviceType, setDeviceType] = useState('desktop')
     const [error, setError] = useState(null)
     const [retryCount, setRetryCount] = useState(0)
+    const [remainingHoldMs, setRemainingHoldMs] = useState(() => (
+        getSeatLockRemainingMs(seatLock?.lockExpiresAt)
+    ))
+    const [editReleasePending, setEditReleasePending] = useState(false)
     const maxRetries = 3
 
     /*
@@ -84,6 +104,8 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
     const paymentIdRef = useRef(null)
 
     const bookingStartedRef = useRef(false)
+    const paymentAttemptLockRef = useRef(null)
+    const expiredLockClearedRef = useRef(false)
 
     const [feePerTicket] = useState(
         () => Math.floor(Math.random() * (20 - 15 + 1)) + 15
@@ -155,6 +177,13 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
     const isMobile = deviceType === 'mobile'
 
     const paymentInProgress = paymentStatus === "processing" || isPaymentProcessing
+    const isPhysicalShow = Boolean(show?.screen)
+    const showId = show?._id?.toString?.() || show?._id
+    const lockMatchesCheckout = isPhysicalShow
+        && seatLock?.showId === showId
+        && haveSameSeatLabels(seatLock?.seats, seats)
+        && Boolean(seatLock?.lockToken)
+    const holdExpired = isPhysicalShow && (!lockMatchesCheckout || remainingHoldMs <= 0)
     const screenDisplayName = getScreenDisplayName(show?.screen)
     const formattedShowDate = formatDate(show?.date, "EEE, dd MMM, yyyy")
     const formattedShowTime = formatParsedTime(show?.time)
@@ -162,6 +191,30 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
         { label: "Base Convenience Fee", amount: baseAmount },
         { label: "GST @18%", amount: gst },
     ], [baseAmount, gst])
+
+    useEffect(() => {
+        if (!isPhysicalShow || !lockMatchesCheckout) {
+            setRemainingHoldMs(0)
+            return undefined
+        }
+
+        const updateRemaining = () => {
+            setRemainingHoldMs(getSeatLockRemainingMs(seatLock.lockExpiresAt))
+        }
+
+        updateRemaining()
+        const intervalId = window.setInterval(updateRemaining, 1000)
+        return () => window.clearInterval(intervalId)
+    }, [isPhysicalShow, lockMatchesCheckout, seatLock?.lockExpiresAt])
+
+    useEffect(() => {
+        if (!isPhysicalShow || remainingHoldMs > 0 || expiredLockClearedRef.current) {
+            return
+        }
+
+        expiredLockClearedRef.current = true
+        dispatch(clearFrontendSeatLockState())
+    }, [dispatch, isPhysicalShow, remainingHoldMs])
 
     /*
     * ============================================================
@@ -239,6 +292,23 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
             return
         }
 
+        if (isPhysicalShow) {
+            const activeRemainingMs = getSeatLockRemainingMs(seatLock?.lockExpiresAt)
+            const validLock = lockMatchesCheckout && activeRemainingMs > 0
+
+            if (!validLock) {
+                setError("Your seat hold has expired. Please select your seats again.")
+                return
+            }
+
+            paymentAttemptLockRef.current = {
+                lockToken: seatLock.lockToken,
+                lockExpiresAt: seatLock.lockExpiresAt,
+            }
+        } else {
+            paymentAttemptLockRef.current = null
+        }
+
         setError(null)
         setRetryCount(0)
         setPaymentStatus("processing")
@@ -255,7 +325,16 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
         openedOrderIdRef.current = null
         dispatch(validateSeatBookingRequest({ showId: show._id, seats }))
 
-    }, [isPaymentProcessing, paymentStatus, show?._id, seats, dispatch])
+    }, [
+        dispatch,
+        isPaymentProcessing,
+        isPhysicalShow,
+        lockMatchesCheckout,
+        paymentStatus,
+        seatLock,
+        seats,
+        show?._id,
+    ])
 
     /*
     * ============================================================
@@ -290,10 +369,24 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
         */
         setPaymentStage("creating-order")
 
+        const paymentLock = paymentAttemptLockRef.current
+        if (
+            isPhysicalShow
+            && (!paymentLock?.lockToken || getSeatLockRemainingMs(paymentLock.lockExpiresAt) <= 0)
+        ) {
+            setError("Your seat hold has expired. Please select your seats again.")
+            setPaymentStatus("failed")
+            setPaymentStage("idle")
+            dispatch(clearFrontendSeatLockState())
+            dispatch(clearValidationResult())
+            return
+        }
+
         dispatch(createRazorpayOrderRequest({
             showId: show._id,
             seats,
             feePerTicket,
+            ...(paymentLock?.lockToken ? { lockToken: paymentLock.lockToken } : {}),
         }))
 
         /*
@@ -301,7 +394,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
         * reused later.
         */
         dispatch(clearValidationResult())
-    }, [paymentStage, validationResult, show._id, seats, feePerTicket, dispatch])
+    }, [paymentStage, validationResult, show._id, seats, feePerTicket, dispatch, isPhysicalShow])
 
     /*
     * ============================================================
@@ -322,7 +415,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
             return
         }
 
-        setError(bookingError || "Unable to validate the selected seats.")
+        setError(bookingError?.message || bookingError || "Unable to validate the selected seats.")
         setPaymentStatus("failed")
         setPaymentStage("idle")
     }, [paymentStage, bookingError])
@@ -344,10 +437,23 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
             return
         }
 
-        setError(paymentError || "Failed to create payment order.")
+        const prePaymentLockMessages = {
+            SEAT_LOCK_EXPIRED: "Your seat hold has expired. Please select your seats again.",
+            SEAT_LOCK_NOT_OWNED: "Your seat hold is no longer active. Please select your seats again.",
+            SEAT_LOCK_CONFLICT: "One or more selected seats are no longer available. Please select your seats again.",
+        }
+        setError(
+            prePaymentLockMessages[paymentError?.code]
+            || paymentError?.message
+            || paymentError
+            || "Failed to create payment order."
+        )
+        if (prePaymentLockMessages[paymentError?.code]) {
+            dispatch(clearFrontendSeatLockState())
+        }
         setPaymentStatus("failed")
         setPaymentStage("idle")
-    }, [paymentStage, paymentError])
+    }, [dispatch, paymentStage, paymentError])
 
     /*
     * ============================================================
@@ -396,6 +502,17 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
                     return
                 }
 
+                if (
+                    isPhysicalShow
+                    && getSeatLockRemainingMs(paymentAttemptLockRef.current?.lockExpiresAt) <= 0
+                ) {
+                    setError("Your seat hold has expired. Please select your seats again.")
+                    setPaymentStatus("failed")
+                    setPaymentStage("idle")
+                    dispatch(clearFrontendSeatLockState())
+                    return
+                }
+
                 setPaymentStage("checkout")
 
                 const options = {
@@ -432,6 +549,9 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
                             convenienceFee: razorpayOrder.convenienceFee ?? convenienceFee,
                             signature:
                             response.razorpay_signature,
+                            ...(paymentAttemptLockRef.current?.lockToken
+                                ? { lockToken: paymentAttemptLockRef.current.lockToken }
+                                : {}),
                         }
 
                         /*
@@ -494,6 +614,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
             feePerTicket,
             convenienceFee,
             dispatch,
+            isPhysicalShow,
     ])
 
     /*
@@ -514,6 +635,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
         }
 
         setPaymentStatus("success")
+        dispatch(clearFrontendSeatLockState())
         // setPaymentStage("idle")
 
         /*
@@ -560,6 +682,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
         formattedShowDate,
         formattedShowTime,
         navigate,
+        dispatch,
     ])
 
     /*
@@ -581,8 +704,11 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
 
         const paymentReference =paymentIdRef.current
 
-        const message =
-            paymentReference
+        const capturedLockFailure = bookingError?.code === "PAYMENT_CAPTURED_SEAT_LOCK_EXPIRED"
+            || bookingError?.code === "PAYMENT_CAPTURED_SEAT_LOCK_INVALID"
+        const message = capturedLockFailure
+            ? `Your payment was received, but we could not confirm the booking because the seat hold was no longer valid. Please contact support${paymentReference ? ` with your payment ID: ${paymentReference}` : " with your payment details"}.`
+            : paymentReference
                 ? `Booking failed after payment. Please contact support with your payment ID: ${paymentReference}`
                 : "Booking could not be confirmed. Please contact support."
 
@@ -592,6 +718,75 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
     }, [
         paymentStage,
         bookingError,
+    ])
+
+    const returnToSeatSelection = useCallback(() => {
+        setEditReleasePending(false)
+        handlePreviousStep()
+    }, [handlePreviousStep])
+
+    const handleEditSeats = useCallback(() => {
+        if (releaseLoading || editReleasePending) {
+            return
+        }
+
+        if (!isPhysicalShow) {
+            returnToSeatSelection()
+            return
+        }
+
+        if (holdExpired || !seatLock?.lockToken) {
+            dispatch(clearFrontendSeatLockState())
+            returnToSeatSelection()
+            return
+        }
+
+        setEditReleasePending(true)
+        setError(null)
+        dispatch(releaseSeatLockRequest({
+            showId,
+            seats,
+            lockToken: seatLock.lockToken,
+        }))
+    }, [
+        dispatch,
+        editReleasePending,
+        holdExpired,
+        isPhysicalShow,
+        releaseLoading,
+        returnToSeatSelection,
+        seatLock?.lockToken,
+        seats,
+        showId,
+    ])
+
+    useEffect(() => {
+        if (!editReleasePending || releaseLoading) {
+            return
+        }
+
+        if (!seatLock) {
+            returnToSeatSelection()
+            return
+        }
+
+        if (releaseError) {
+            if (releaseError.code === "SEAT_LOCK_EXPIRED" || releaseError.code === "SEAT_LOCK_NOT_OWNED") {
+                dispatch(clearFrontendSeatLockState())
+                returnToSeatSelection()
+                return
+            }
+
+            setError(releaseError.message || "We could not release the seat hold. Please try again.")
+            setEditReleasePending(false)
+        }
+    }, [
+        dispatch,
+        editReleasePending,
+        releaseError,
+        releaseLoading,
+        returnToSeatSelection,
+        seatLock,
     ])
 
     /*
@@ -663,6 +858,8 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
     const renderErrorAlert = useCallback(() => {
         if (!error) return null;
 
+        const canReturnToSeats = isPhysicalShow && holdExpired && !paymentIdRef.current
+
         return (
             <Alert
                 title="Error"
@@ -673,8 +870,9 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
                 onClose={() => setError(null)}
                 className="mb-4"
                 action={
-                    retryCount < maxRetries &&  paymentStage === "idle" && 
-                    (
+                    canReturnToSeats
+                        ? <Button size="small" onClick={handleEditSeats}>Select Seats</Button>
+                        : retryCount < maxRetries && paymentStage === "idle" && !paymentIdRef.current && (
                         <Button 
                             size="small" 
                             onClick={() => {
@@ -689,7 +887,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
                 }
             />
         );
-    }, [error, retryCount, paymentStage, handleRazorPay]);
+    }, [error, retryCount, paymentStage, handleRazorPay, handleEditSeats, holdExpired, isPhysicalShow]);
 
     return (
         <div 
@@ -700,9 +898,28 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
             <section className="checkout-main-column">
                 <Card className="checkout-flow-card" variant="borderless">
                   <div className="checkout-heading">
-                    <Title level={3}>Complete Your Booking</Title>
-                    <Text type="secondary">Review your details and continue to Razorpay secure checkout.</Text>
+                    <div>
+                      <Title level={3}>Complete Your Booking</Title>
+                      <Text type="secondary">Review your details and continue to Razorpay secure checkout.</Text>
+                    </div>
+                    {isPhysicalShow && !holdExpired && (
+                      <div className="checkout-hold-indicator" role="status" aria-label="Seat hold time remaining">
+                        <ClockCircleOutlined aria-hidden="true" />
+                        <span>Your seats are held for <strong>{formatSeatLockRemaining(remainingHoldMs)}</strong></span>
+                      </div>
+                    )}
                   </div>
+
+                  {isPhysicalShow && holdExpired && (
+                    <Alert
+                      title="Your seat hold has expired"
+                      description="Please return to Seat Selection and choose your seats again."
+                      type="warning"
+                      showIcon
+                      className="checkout-hold-expired"
+                      action={<Button size="small" onClick={handleEditSeats}>Select Seats</Button>}
+                    />
+                  )}
 
                   <section className="checkout-flow-section">
                     <div className="checkout-section-heading">
@@ -775,8 +992,9 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
 
                   <Button
                     size="large"
-                    onClick={handlePreviousStep}
-                    disabled={paymentInProgress}
+                    onClick={handleEditSeats}
+                    disabled={paymentInProgress || releaseLoading}
+                    loading={releaseLoading}
                     className="checkout-edit-seats"
                     aria-label="Edit selected seats"
                     icon={<ArrowLeftOutlined aria-hidden="true" />}
@@ -800,7 +1018,7 @@ const PaymentSummary = React.memo(({show, seats, showSeats = [], handlePreviousS
                     feeBreakdown={feeBreakdown}
                     ctaLabel={paymentInProgress ? "Processing..." : `Pay ${formatCurrency(totalAmount)}`}
                     ctaAriaLabel={`Pay ${formatCurrency(totalAmount)} with Razorpay`}
-                    ctaDisabled={paymentInProgress}
+                    ctaDisabled={paymentInProgress || holdExpired}
                     ctaLoading={paymentInProgress}
                     onCtaClick={handleRazorPay}
                 />

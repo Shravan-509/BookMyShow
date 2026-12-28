@@ -296,6 +296,7 @@ export const SeatLayout = ({
         const seatId = seat.seatNumber;
         const seatType = seat.seatType || "STANDARD";
         const isBooked = seat.status === SHOWSEAT_STATUS.BOOKED;
+        const isUnavailable = seat.status === SHOWSEAT_STATUS.LOCKED || isBooked;
         const isSelected = selectedSeats.includes(seatId);
         const seatTypeLabel = getSeatTypeLabel(seatType);
         const seatPrice = typeof getSeatPrice === "function" ? getSeatPrice(seatType) : null;
@@ -305,11 +306,11 @@ export const SeatLayout = ({
                 key={seat.showSeatId || `${seat.row}-${seat.column}-${seat.seatNumber}`}
                 size="small"
                 type={isSelected ? "primary" : "default"}
-                className={buildButtonClass({ isBooked, isSelected, seatType, isPhysical: true })}
+                className={buildButtonClass({ isBooked: isUnavailable, isSelected, seatType, isPhysical: true })}
                 style={physicalCellStyle}
-                disabled={isBooked}
+                disabled={isUnavailable}
                 data-testid={`seat-${seatId}`}
-                aria-label={`Seat ${seatId}, ${seatTypeLabel}, ${isBooked ? "Booked" : isSelected ? "Selected" : "Available"}`}
+                aria-label={`Seat ${seatId}, ${seatTypeLabel}, ${isBooked ? "Booked" : isUnavailable ? "Unavailable" : isSelected ? "Selected" : "Available"}`}
                 aria-pressed={isSelected}
                 title={`${seatId} • ${seatTypeLabel}${seatPrice ? ` • ₹${seatPrice}` : ""}`}
                 onClick={() => onSeatSelect(seatId)}

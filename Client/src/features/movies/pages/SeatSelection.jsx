@@ -25,8 +25,12 @@ import {
   selectShowLoading,
 } from "../../../redux/slices/showSlice";
 import {
+  acquireSeatLockRequest,
   clearShowSeats,
   fetchShowSeatsRequest,
+  selectShowSeatLock,
+  selectShowSeatLockError,
+  selectShowSeatLockLoading,
   selectShowSeatError,
   selectShowSeatInventory,
   selectShowSeatLoading,
@@ -41,6 +45,11 @@ import {
   resolveSeatTypePrice,
   SUPPORTED_SEAT_TYPES,
 } from "../../../utils/ticketPricing";
+import {
+  getAcquireLockMessage,
+  getSeatLockRemainingMs,
+  haveSameSeatLabels,
+} from "../../../utils/seatLock";
 
 const { Text, Title } = Typography;
 const MAX_SELECTABLE_SEATS = 5;
@@ -87,6 +96,8 @@ const Booking = () => {
   const [desiredTicketCount, setDesiredTicketCount] = useState(2);
   const [isSeatMapExpanded, setIsSeatMapExpanded] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
+  const [pendingLockSeats, setPendingLockSeats] = useState(null);
+  const [reconcileAfterConflict, setReconcileAfterConflict] = useState(false);
   const [seatPreferences] = useState({
     preferCenter: true,
     preferBack: false,
@@ -99,6 +110,9 @@ const Booking = () => {
   const showSeatInventory = useSelector(selectShowSeatInventory);
   const showSeatLoading = useSelector(selectShowSeatLoading);
   const showSeatError = useSelector(selectShowSeatError);
+  const showSeatLock = useSelector(selectShowSeatLock);
+  const showSeatLockLoading = useSelector(selectShowSeatLockLoading);
+  const showSeatLockError = useSelector(selectShowSeatLockError);
   const resolvedTotalSeats = show?.screen?.capacity ?? show?.totalSeats ?? 0;
   const hasInitializedInventory = showSeatInventory?.layoutStatus === SHOWSEAT_LAYOUT_STATUS.INITIALIZED;
   const isScreenAwareShow = Boolean(show?.screen);
@@ -173,8 +187,11 @@ const Booking = () => {
   }, [dispatch, loadedShowId, params.id, show?.screen]);
 
   const handlePreviousStep = useCallback(() => {
-    setCurrentStep((prev) => prev - 1);
-  }, []);
+    setCurrentStep(0);
+    if (show?.screen) {
+      dispatch(fetchShowSeatsRequest({ showId: loadedShowId }));
+    }
+  }, [dispatch, loadedShowId, show?.screen]);
 
   const handleNextStep = useCallback(() => {
     if (currentStep === 0 && selectedSeats.length === 0) {
@@ -182,8 +199,83 @@ const Booking = () => {
       return;
     }
 
-    setCurrentStep((prev) => prev + 1);
-  }, [currentStep, selectedSeats.length]);
+    if (!canRenderPhysicalLayout) {
+      setCurrentStep(1);
+      return;
+    }
+
+    if (showSeatLockLoading) {
+      return;
+    }
+
+    const seatsToLock = [...selectedSeats];
+    setPendingLockSeats(seatsToLock);
+    dispatch(acquireSeatLockRequest({ showId: loadedShowId, seats: seatsToLock }));
+  }, [
+    canRenderPhysicalLayout,
+    currentStep,
+    dispatch,
+    loadedShowId,
+    selectedSeats,
+    showSeatLockLoading,
+  ]);
+
+  useEffect(() => {
+    if (!pendingLockSeats || showSeatLockLoading || !showSeatLock) {
+      return;
+    }
+
+    const matchingLock = showSeatLock.showId === loadedShowId
+      && haveSameSeatLabels(showSeatLock.seats, pendingLockSeats)
+      && Boolean(showSeatLock.lockToken)
+      && getSeatLockRemainingMs(showSeatLock.lockExpiresAt) > 0;
+
+    if (matchingLock) {
+      const transitionId = window.setTimeout(() => {
+        setPendingLockSeats(null);
+        setCurrentStep(1);
+      }, 0);
+      return () => window.clearTimeout(transitionId);
+    }
+
+    return undefined;
+  }, [loadedShowId, pendingLockSeats, showSeatLock, showSeatLockLoading]);
+
+  useEffect(() => {
+    if (!pendingLockSeats || showSeatLockLoading || !showSeatLockError) {
+      return;
+    }
+
+    const conflictCodes = new Set([
+      "SEAT_ALREADY_BOOKED",
+      "SEAT_ALREADY_LOCKED",
+      "SEAT_LOCK_CONFLICT",
+    ]);
+    notify("error", getAcquireLockMessage(showSeatLockError.code));
+
+    if (conflictCodes.has(showSeatLockError.code)) {
+      dispatch(fetchShowSeatsRequest({ showId: loadedShowId }));
+    }
+
+    const failureId = window.setTimeout(() => {
+      setPendingLockSeats(null);
+      setReconcileAfterConflict(conflictCodes.has(showSeatLockError.code));
+    }, 0);
+    return () => window.clearTimeout(failureId);
+  }, [dispatch, loadedShowId, pendingLockSeats, showSeatLockError, showSeatLockLoading]);
+
+  useEffect(() => {
+    if (!reconcileAfterConflict || !canRenderPhysicalLayout) {
+      return;
+    }
+
+    const availableLabels = new Set(physicalAvailableSeats.map((seat) => seat.seatNumber));
+    const reconciliationId = window.setTimeout(() => {
+      setSelectedSeats((previous) => previous.filter((seat) => availableLabels.has(seat)));
+      setReconcileAfterConflict(false);
+    }, 0);
+    return () => window.clearTimeout(reconciliationId);
+  }, [canRenderPhysicalLayout, physicalAvailableSeats, reconcileAfterConflict]);
 
   const incrementTicketCount = useCallback(() => {
     setDesiredTicketCount((prev) => Math.min(MAX_SELECTABLE_SEATS, prev + 1));
@@ -417,6 +509,7 @@ const Booking = () => {
               seatPricing={selectedSeatPricing.seatPricing}
               ticketAmount={selectedSeatPricing.ticketAmount}
               ctaDisabled={selectedSeats.length === 0 || currentStep !== 0}
+              ctaLoading={showSeatLockLoading}
               onCtaClick={handleNextStep}
             />
           </aside>
@@ -463,6 +556,7 @@ const Booking = () => {
               size="large"
               onClick={handleNextStep}
               disabled={selectedSeats.length === 0}
+              loading={showSeatLockLoading}
               className="bg-[#f84464]! hover:bg-[#dc3558]! min-w-30!"
             >
               Continue

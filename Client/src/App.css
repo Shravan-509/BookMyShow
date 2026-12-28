@@ -1525,6 +1525,32 @@ table th {
   margin-bottom: 18px;
 }
 
+.checkout-heading {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.checkout-hold-indicator {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 7px;
+  align-items: center;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid #fecdd3;
+  border-radius: 6px;
+  background: #fff1f4;
+  color: #9f1239;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.checkout-hold-expired {
+  margin-bottom: 16px;
+}
+
 .checkout-flow-card.ant-card,
 .checkout-section-card.ant-card,
 .checkout-status-card.ant-card {
@@ -2130,6 +2156,16 @@ table th {
 
   .checkout-payment-method {
     grid-template-columns: 1fr;
+  }
+
+  .checkout-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .checkout-hold-indicator {
+    align-self: flex-start;
+    white-space: normal;
   }
 
   .booking-confirmation-shell {

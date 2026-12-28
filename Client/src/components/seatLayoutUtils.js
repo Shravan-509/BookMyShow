@@ -5,6 +5,7 @@ export const SHOWSEAT_LAYOUT_STATUS = Object.freeze({
 
 export const SHOWSEAT_STATUS = Object.freeze({
   AVAILABLE: "AVAILABLE",
+  LOCKED: "LOCKED",
   BOOKED: "BOOKED",
 });
 

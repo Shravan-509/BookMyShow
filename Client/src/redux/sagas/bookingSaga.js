@@ -11,6 +11,15 @@ import {
 } from "../slices/bookingSlice";
 import { notify } from "../../utils/notificationUtils";
 
+export const normalizeBookingRequestError = (error, fallbackMessage) => {
+    const responseData = error?.response?.data || error || {};
+    return {
+        message: responseData.message || error?.message || fallbackMessage,
+        code: responseData.code || null,
+        status: error?.response?.status || responseData.statusCode || null,
+    };
+};
+
 // Worker Sagas
 function* validateSeatBookingSaga(action) {
     try{
@@ -52,15 +61,15 @@ export function* bookSeatsSaga(action) {
         }
         else
         {
-            yield put(bookSeatsFailure(response.message))
+            yield put(bookSeatsFailure(normalizeBookingRequestError(response, "Booking failed")))
             notify("warning", response.message || "Booking failed");
         }
     }
     catch(error)
     {
-        const errorMessage = error.response?.data?.message || error.message
-        yield put(bookSeatsFailure(errorMessage));
-       notify("error", "Error processing booking. Please try again.", error?.message)
+        const normalizedError = normalizeBookingRequestError(error, "Booking failed")
+        yield put(bookSeatsFailure(normalizedError));
+       notify("error", "Error processing booking. Please try again.", normalizedError.message)
     }
 }
 
@@ -163,15 +172,15 @@ export function* createRazorpayOrderSaga(action){
     } 
     else 
     {
-      yield put(createRazorpayOrderFailure(response.message))
+      yield put(createRazorpayOrderFailure(normalizeBookingRequestError(response, "Failed to create payment order")))
       notify("warning", response.message || "Failed to create payment order");
     }
   } 
   catch (error) 
   {
-    const errorMessage = error.response?.data?.message || error.message
-    yield put(createRazorpayOrderFailure(errorMessage));
-    notify("error", "Error creating payment order. Please try again.", errorMessage)
+    const normalizedError = normalizeBookingRequestError(error, "Failed to create payment order")
+    yield put(createRazorpayOrderFailure(normalizedError));
+    notify("error", "Error creating payment order. Please try again.", normalizedError.message)
   }
 }
 
