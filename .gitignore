@@ -24,3 +24,20 @@ coverage/
 # Document render scratch output
 rendered/
 *_render/
+
+# Python bytecode and cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python virtual environments
+.venv/
+.venv-backup/
+venv/
+
+# Python testing and tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/

@@ -24,16 +24,34 @@ import logging
 import os
 import random
 import sys
+from time import monotonic
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 import requests
 from collections import Counter, defaultdict
 
 
 LOG = logging.getLogger("show_scheduler")
+DEFAULT_SCHEDULE_TIMEZONE = "Asia/Kolkata"
+
+
+def current_time() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def schedule_timezone(config: dict[str, Any]) -> ZoneInfo:
+    return ZoneInfo(config["schedule"].get("timezone", DEFAULT_SCHEDULE_TIMEZONE))
+
+
+def show_start(day: str, time: str, theatre_timezone: ZoneInfo) -> datetime:
+    return datetime.fromisoformat(f"{day}T{time}").replace(
+        tzinfo=theatre_timezone
+    ).astimezone(timezone.utc)
+SUPPORTED_SEAT_TYPES = ("STANDARD", "PREMIUM", "RECLINER")
 
 
 def unwrap_api_data(payload: Any) -> Any:
@@ -93,6 +111,20 @@ class ScreenResolution:
     action: str
     reason: str | None = None
     screen: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ScreenContext:
+    action: str
+    reason: str | None = None
+    capacity: int = 0
+    active_seat_count: int = 0
+    seat_type_distribution: dict[str, int] | None = None
+    ticket_price: float | int | None = None
+    ticket_pricing: dict[str, float | int] | None = None
+    missing_seat_types: tuple[str, ...] = ()
+    unsupported_seat_types: tuple[str, ...] = ()
+    error: str | None = None
 
 
 class ApiClient:
@@ -264,6 +296,24 @@ class ApiClient:
             )
 
         return data
+
+    def get_seats_by_screen(self, screen_id: str) -> dict[str, Any]:
+        response = self.session.get(
+            self._url("seats_by_screen", screenId=screen_id),
+            timeout=self.timeout,
+        )
+        body = self._json(response)
+        seats = unwrap_api_data(body)
+
+        if not isinstance(seats, list):
+            raise RuntimeError(
+                f"Seats endpoint for screen {screen_id} did not return a list."
+            )
+
+        return {
+            "seats": seats,
+            "summary": body.get("summary", {}) if isinstance(body, dict) else {},
+        }
 
     def get_all_shows(self, theatres: list[dict[str, Any]]) -> list[dict[str, Any]]:
         all_shows = []
@@ -450,6 +500,96 @@ def resolve_screen_for_slot(
     return ScreenResolution(action="create", screen=matched)
 
 
+def is_positive_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+
+def collect_schedulable_screens(
+    theatres: list[dict[str, Any]],
+    screens_by_theatre: dict[str, list[dict[str, Any]]],
+    config: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    slots = [ShowSlot(name=item["name"], time=item["time"]) for item in config["schedule"]["show_slots"]]
+    result: dict[str, dict[str, Any]] = {}
+
+    for theatre in active_theatres(theatres):
+        theatre_id = mongo_id(theatre.get("_id"))
+        screens = screens_by_theatre.get(theatre_id, [])
+        for slot in slots:
+            resolution = resolve_screen_for_slot(theatre, screens, slot, config)
+            if resolution.action == "create" and resolution.screen:
+                result[mongo_id(resolution.screen.get("_id"))] = resolution.screen
+
+    return result
+
+
+def build_screen_context(
+    screen: dict[str, Any],
+    seat_inventory: dict[str, Any],
+    config: dict[str, Any],
+) -> ScreenContext:
+    capacity = int(screen.get("capacity") or 0)
+    active_seats = [seat for seat in seat_inventory.get("seats", []) if seat.get("isActive", True)]
+    normalized_types = [str(seat.get("seatType", "")).strip().upper() for seat in active_seats]
+    distribution = Counter(normalized_types)
+    active_seat_count = len(active_seats)
+
+    if active_seat_count == 0 or active_seat_count != capacity:
+        return ScreenContext(
+            action="skip",
+            reason="SCREEN_NOT_READY",
+            capacity=capacity,
+            active_seat_count=active_seat_count,
+            seat_type_distribution=dict(sorted(distribution.items())),
+        )
+
+    unsupported = tuple(sorted(seat_type or "UNKNOWN" for seat_type in set(distribution) - set(SUPPORTED_SEAT_TYPES)))
+    if unsupported:
+        return ScreenContext(
+            action="skip",
+            reason="UNSUPPORTED_SEAT_CATEGORY",
+            capacity=capacity,
+            active_seat_count=active_seat_count,
+            seat_type_distribution=dict(sorted(distribution.items())),
+            unsupported_seat_types=unsupported,
+        )
+
+    screen_id = mongo_id(screen.get("_id"))
+    pricing_config = config["schedule"].get("screen_pricing", {}).get(screen_id)
+    configured_prices = pricing_config.get("ticketPricing", {}) if isinstance(pricing_config, dict) else {}
+    actual_types = tuple(sorted(distribution))
+    missing_types = tuple(
+        seat_type
+        for seat_type in actual_types
+        if not is_positive_number(configured_prices.get(seat_type))
+    )
+    ticket_price = pricing_config.get("ticketPrice") if isinstance(pricing_config, dict) else None
+
+    if not is_positive_number(ticket_price) or missing_types:
+        return ScreenContext(
+            action="skip",
+            reason="SCREEN_PRICING_INCOMPLETE",
+            capacity=capacity,
+            active_seat_count=active_seat_count,
+            seat_type_distribution=dict(sorted(distribution.items())),
+            missing_seat_types=missing_types,
+            error=None if is_positive_number(ticket_price) else "ticketPrice must be a positive number.",
+        )
+
+    ticket_pricing = {
+        seat_type: configured_prices[seat_type]
+        for seat_type in actual_types
+    }
+    return ScreenContext(
+        action="create",
+        capacity=capacity,
+        active_seat_count=active_seat_count,
+        seat_type_distribution=dict(sorted(distribution.items())),
+        ticket_price=ticket_price,
+        ticket_pricing=ticket_pricing,
+    )
+
+
 def existing_slot_keys(
     shows: Iterable[dict[str, Any]]
 ) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
@@ -633,6 +773,9 @@ def build_plan(
     config: dict[str, Any],
     screens_by_theatre: dict[str, list[dict[str, Any]]] | None = None,
     screen_errors: dict[str, str] | None = None,
+    screen_contexts: dict[str, ScreenContext] | None = None,
+    *,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
 
     schedule_cfg = config["schedule"]
@@ -701,13 +844,16 @@ def build_plan(
         config
     )
 
-    today = datetime.now().date()
+    theatre_timezone = schedule_timezone(config)
+    now = current_time() if now is None else now
+    today = now.astimezone(theatre_timezone).date()
 
     planned: list[
         dict[str, Any]
     ] = []
     screens_by_theatre = screens_by_theatre or {}
     screen_errors = screen_errors or {}
+    screen_contexts = screen_contexts or {}
 
     for offset in range(
         start_offset,
@@ -872,6 +1018,46 @@ def build_plan(
                     )
                     continue
 
+                screen_context = screen_contexts.get(screen_id)
+                if not screen_context or screen_context.action != "create":
+                    context = screen_context or ScreenContext(
+                        action="skip",
+                        reason="SEAT_API_ERROR",
+                        error="Seat inventory was not loaded.",
+                    )
+                    planned.append(
+                        {
+                            "action": "skip",
+                            "reason": context.reason,
+                            "theatreName": theatre_name,
+                            "theatreId": theatre_id,
+                            "screenName": screen.get("name", screen_id),
+                            "screenId": screen_id,
+                            "screenCapacity": context.capacity or screen.get("capacity"),
+                            "activeSeatCount": context.active_seat_count,
+                            "seatTypeDistribution": context.seat_type_distribution or {},
+                            "missingSeatTypes": list(context.missing_seat_types),
+                            "unsupportedSeatTypes": list(context.unsupported_seat_types),
+                            "error": context.error,
+                            "date": target_date.isoformat(),
+                            "time": slot.time,
+                            "showName": slot.name,
+                        }
+                    )
+                    continue
+
+                if show_start(slot_key[1], slot.time, theatre_timezone) <= now:
+                    planned.append({
+                        "action": "skip",
+                        "reason": "PAST_SHOWTIME",
+                        "theatreName": theatre_name,
+                        "theatreId": theatre_id,
+                        "date": slot_key[1],
+                        "time": slot.time,
+                        "showName": slot.name,
+                    })
+                    continue
+
                 movie = choose_movie_for_slot(
                     movies=eligible,
                     show_date=target_date,
@@ -894,11 +1080,8 @@ def build_plan(
                     ),
                     "time": slot.time,
                     "movie": movie_id,
-                    "ticketPrice": (
-                        theatre_default[
-                            "ticketPrice"
-                        ]
-                    ),
+                    "ticketPrice": screen_context.ticket_price,
+                    "ticketPricing": screen_context.ticket_pricing,
                     "theatre": theatre_id,
                     "screen": screen_id,
                 }
@@ -917,7 +1100,9 @@ def build_plan(
                             theatre_name
                         ),
                         "screenName": screen.get("name", screen_id),
-                        "screenCapacity": screen.get("capacity"),
+                        "screenCapacity": screen_context.capacity,
+                        "activeSeatCount": screen_context.active_seat_count,
+                        "seatTypeDistribution": screen_context.seat_type_distribution,
                     }
                 )
 
@@ -947,7 +1132,12 @@ def summarize_plan(plan: list[dict[str, Any]], apply: bool = False) -> dict[str,
         "skipped_no_screen_assignment": 0,
         "skipped_invalid_screen_assignment": 0,
         "skipped_occupied": 0,
+        "skipped_past_showtime": 0,
         "screen_api_errors": 0,
+        "seat_api_errors": 0,
+        "screens_not_ready": 0,
+        "screen_pricing_incomplete": 0,
+        "unsupported_seat_categories": 0,
         "errors": 0,
     }
 
@@ -965,8 +1155,18 @@ def summarize_plan(plan: list[dict[str, Any]], apply: bool = False) -> dict[str,
             summary["skipped_invalid_screen_assignment"] += 1
         elif reason == "OCCUPIED":
             summary["skipped_occupied"] += 1
+        elif reason == "PAST_SHOWTIME":
+            summary["skipped_past_showtime"] += 1
         elif reason == "SCREEN_API_ERROR":
             summary["screen_api_errors"] += 1
+        elif reason == "SEAT_API_ERROR":
+            summary["seat_api_errors"] += 1
+        elif reason == "SCREEN_NOT_READY":
+            summary["screens_not_ready"] += 1
+        elif reason == "SCREEN_PRICING_INCOMPLETE":
+            summary["screen_pricing_incomplete"] += 1
+        elif reason == "UNSUPPORTED_SEAT_CATEGORY":
+            summary["unsupported_seat_categories"] += 1
         else:
             summary["errors"] += 1
 
@@ -993,36 +1193,68 @@ def print_plan(plan: list[dict[str, Any]], limit: int | None = None) -> None:
     rows = plan if limit is None else plan[:limit]
     for idx, item in enumerate(rows, start=1):
         if item.get("action") == "skip":
+            screen_details = ""
+            if item.get("screenName"):
+                screen_details = f"Screen: {item['screenName']} | "
+                if item.get("activeSeatCount") is not None and item.get("screenCapacity") is not None:
+                    screen_details += f"Seats: {item['activeSeatCount']} / {item['screenCapacity']} | "
+            diagnostic = ""
+            if item.get("missingSeatTypes"):
+                diagnostic = f"Missing types: {', '.join(item['missingSeatTypes'])} | "
+            elif item.get("unsupportedSeatTypes"):
+                diagnostic = f"Unsupported types: {', '.join(item['unsupportedSeatTypes'])} | "
+            elif item.get("error"):
+                diagnostic = f"Error: {item['error']} | "
+            reason = item["reason"]
+            if reason != "PAST_SHOWTIME":
+                reason = reason.replace("_", " ")
             print(
                 f"{idx:03d}. Theatre: {item['theatreName']} | "
+                f"{screen_details}"
                 f"Date: {item['date']} | Time: {item['time']} | "
                 f"Show Name: {item['showName']} | "
-                f"Action: SKIPPED - {item['reason'].replace('_', ' ')}"
+                f"{diagnostic}"
+                f"Action: SKIPPED - {reason}"
             )
             continue
 
         p = item["payload"]
+        distribution = ", ".join(
+            f"{seat_type}={count}"
+            for seat_type, count in item["seatTypeDistribution"].items()
+        )
+        pricing = ", ".join(
+            f"{seat_type}=₹{price}"
+            for seat_type, price in p["ticketPricing"].items()
+        )
         print(
             f"{idx:03d}. Theatre: {item['theatreName']} | "
             f"Screen: {item['screenName']} | "
-            f"Screen Capacity: {item['screenCapacity']} | "
+            f"Seats: {item['activeSeatCount']} / {item['screenCapacity']} | "
+            f"Types: {distribution} | "
             f"Date: {p['date']} | Time: {p['time']} | "
             f"Show Name: {p['name']} | Movie: {item['movieName']} | "
-            f"Ticket Price: ₹{p['ticketPrice']} | Action: WOULD CREATE"
+            f"Fallback: ₹{p['ticketPrice']} | Pricing: {pricing} | "
+            f"Action: WOULD CREATE"
         )
     if limit is not None and len(plan) > limit:
         print(f"... plus {len(plan) - limit} more planned shows")
 
 
 def print_summary(summary: dict[str, int]) -> None:
-    print(f"Shows planned: {summary['shows_planned']}")
+    print(f"Slots evaluated: {summary['shows_planned']}")
     print(f"Would create: {summary['would_create']}")
     print(f"Created: {summary['created']}")
     print(f"Skipped - no active screen: {summary['skipped_no_active_screen']}")
     print(f"Skipped - no screen assignment: {summary['skipped_no_screen_assignment']}")
     print(f"Skipped - invalid screen assignment: {summary['skipped_invalid_screen_assignment']}")
     print(f"Skipped - occupied: {summary['skipped_occupied']}")
+    print(f"Skipped - PAST_SHOWTIME: {summary['skipped_past_showtime']}")
     print(f"Screen API errors: {summary['screen_api_errors']}")
+    print(f"Seat API errors: {summary['seat_api_errors']}")
+    print(f"Skipped - screen not ready: {summary['screens_not_ready']}")
+    print(f"Skipped - screen pricing incomplete: {summary['screen_pricing_incomplete']}")
+    print(f"Skipped - unsupported seat category: {summary['unsupported_seat_categories']}")
     print(f"Errors: {summary['errors']}")
 
 
@@ -1058,6 +1290,26 @@ def run(config: dict[str, Any], apply: bool, show_limit: int | None) -> int:
                 exc,
             )
 
+    screen_contexts: dict[str, ScreenContext] = {}
+    schedulable_screens = collect_schedulable_screens(active, screens_by_theatre, config)
+    for screen_id, screen in schedulable_screens.items():
+        try:
+            seat_inventory = client.get_seats_by_screen(screen_id)
+            screen_contexts[screen_id] = build_screen_context(screen, seat_inventory, config)
+        except Exception as exc:
+            screen_contexts[screen_id] = ScreenContext(
+                action="skip",
+                reason="SEAT_API_ERROR",
+                capacity=int(screen.get("capacity") or 0),
+                error=str(exc),
+            )
+            LOG.error(
+                "Failed to fetch Seats for Screen %s (%s): %s",
+                screen.get("name", screen_id),
+                screen_id,
+                exc,
+            )
+
     LOG.info(
         "Loaded %d movies, %d theatres (%d active), %d shows.",
         len(movies),
@@ -1073,11 +1325,13 @@ def run(config: dict[str, Any], apply: bool, show_limit: int | None) -> int:
         config,
         screens_by_theatre=screens_by_theatre,
         screen_errors=screen_errors,
+        screen_contexts=screen_contexts,
     )
-    print(f"\nPlanned new shows: {len(plan)}")
+    print()
     print_plan(plan, show_limit)
     print()
-    print_summary(summarize_plan(plan, apply=False))
+    summary = summarize_plan(plan, apply=False)
+    print_summary(summary)
 
     retention = int(config["schedule"].get("stale_report_retention_days", 90))
     stale = stale_show_report(shows, retention)
@@ -1092,35 +1346,51 @@ def run(config: dict[str, Any], apply: bool, show_limit: int | None) -> int:
 
     created = 0
     failures = 0
-    print("\nApplying schedule...")
-    for item in plan:
-        if item.get("action") != "create":
-            continue
-
+    expired_during_apply = 0
+    theatre_timezone = schedule_timezone(config)
+    candidates = [item for item in plan if item.get("action") == "create"]
+    print(f"\nApplying schedule: {len(candidates)} creation candidates")
+    started = monotonic()
+    request_total = 0.0
+    completed_requests = 0
+    for processed, item in enumerate(candidates, start=1):
         payload = item["payload"]
-        try:
-            response = client.create_show(payload)
-            created += 1
-            LOG.info(
-                "Created %s %s | %s | %s",
-                payload["date"],
-                payload["time"],
-                item["theatreName"],
-                item["movieName"],
-            )
-        except Exception as exc:
-            failures += 1
-            LOG.error(
-                "Failed %s %s | %s | %s: %s",
-                payload["date"],
-                payload["time"],
-                item["theatreName"],
-                item["movieName"],
-                exc,
-            )
+        request_duration = "N/A"
+        if show_start(payload["date"], payload["time"], theatre_timezone) <= current_time():
+            expired_during_apply += 1
+            result = "SKIPPED (PAST_SHOWTIME)"
+        else:
+            request_started = monotonic()
+            try:
+                client.create_show(payload)
+                created += 1
+                result = "CREATED"
+            except Exception as exc:
+                failures += 1
+                result = "FAILED"
+                LOG.error("Show creation failed for %s %s (%s)",
+                          payload["date"], payload["time"], type(exc).__name__)
+            duration = monotonic() - request_started
+            request_total += duration
+            completed_requests += 1
+            request_duration = f"{duration:.2f}s"
+        average = request_total / completed_requests if completed_requests else 0
+        remaining = len(candidates) - processed
+        eta = f"{average * remaining:.2f}s" if completed_requests >= 3 else "N/A"
+        average_display = f"{average:.2f}s" if completed_requests else "N/A"
+        print(
+            f"[{processed}/{len(candidates)} {processed / len(candidates):.0%}] "
+            f"{item['theatreName']} / {item['screenName']} | {payload['date']} {payload['time']} | "
+            f"Expected ShowSeats: {item['screenCapacity']} | {result} | Request: {request_duration} | "
+            f"Created: {created} | Skipped: {expired_during_apply} | Failed: {failures} | "
+            f"Elapsed: {monotonic() - started:.2f}s | Avg request: {average_display} | ETA: {eta}",
+            flush=True,
+        )
 
     print(f"\nCreated: {created}")
     print(f"Failed:  {failures}")
+    print(f"Skipped - PAST_SHOWTIME: {summary['skipped_past_showtime'] + expired_during_apply}")
+    print(f"Apply elapsed: {monotonic() - started:.2f}s")
     return 1 if failures else 0
 
 

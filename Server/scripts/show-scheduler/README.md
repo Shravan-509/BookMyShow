@@ -48,6 +48,7 @@ POST /bms/v1/auth/login
 GET  /bms/v1/movies
 GET  /bms/v1/theatres
 GET  /bms/v1/theatres/:theatreId/screens?activeOnly=true
+GET  /bms/v1/screens/:screenId/seats
 GET  /bms/v1/shows/theatre/:theatreId
 POST /bms/v1/shows
 ```
@@ -106,6 +107,37 @@ python show_scheduler.py \
 
 ## Scheduling rules
 
+`Slots evaluated` includes skips. `Would create` counts eligible creation
+candidates. Occupied rows omit seat counts when inventory details are absent.
+`--limit` limits preview rows only.
+
+Apply prints one progress line per creation candidate, including failed
+requests and slots that expire before submission. Each line shows the
+expected inventory size, outcome, request duration, running counts, and
+apply elapsed time. ETA starts after three completed requests, including
+failures, and estimates remaining time from their mean duration. Skipped
+candidates have no request duration and may make the ETA conservative.
+
+Set `SHOW_CREATION_TIMING=true` in the backend environment to emit one
+`show_creation_timing` JSON record per Show creation request. It includes
+the request ID and created Show ID when available, handler wall time, and
+stage timings. Repeated callback stage times are summed across attempts.
+`withTransaction` measures the entire driver transaction call, while
+`transactionCallbacks` measures callback work only. The difference includes
+driver overhead and potentially retries, so it cannot isolate commit time.
+Commit-only retries are not counted as extra callbacks. Timing is off by
+default and adds clock reads and one log record when enabled.
+
+The scheduler interprets Show dates and times in `schedule.timezone`, which
+defaults to `Asia/Kolkata`. The seven-calendar-day window starts on the
+theatre's current date with the default zero-day offset, regardless of the
+machine's timezone. Python must have access to the IANA timezone database.
+
+Slots starting at or before the current time are skipped as `PAST_SHOWTIME`.
+Later slots on the same day remain eligible, and skipped slots do not extend
+the window. Apply checks the clock again before every create request. The final
+apply count includes both planning skips and slots that expired during apply.
+
 By default:
 
 - maintain the next 7 calendar days;
@@ -117,8 +149,8 @@ By default:
 - treat Screen-aware occupied slots as `screen + date + time`;
 - conservatively treat legacy Shows without a Screen as occupying
   `theatre + date + time`;
-- infer a theatre's default `ticketPrice` from its most recent existing show;
-- fall back to global defaults if a theatre has no previous shows.
+- require explicit Screen-level fallback and seat-type pricing for physical Shows;
+- include only physical seat types present on the assigned Screen.
 
 A new movie added through the application automatically becomes eligible on
 the next scheduler run because movies are fetched from the API every time.
@@ -135,6 +167,12 @@ Before planning Shows for a Theatre, the scheduler fetches active Screens using
 
 The scheduler never defaults to Screen 1, never chooses the first returned
 Screen, and never infers Screen from capacity.
+
+For every Screen reachable from the configured show slots, the scheduler
+fetches `GET /bms/v1/screens/:screenId/seats` once per execution. A Screen is
+eligible only when its active Seat count equals `Screen.capacity`. Seat API
+failures and incomplete layouts skip that Screen without stopping other
+Theatres. The in-memory inventory cache is discarded when the process exits.
 
 ## Multiplex screen assignments
 
@@ -157,7 +195,38 @@ it is stable. Configured Screen ids are accepted only when they exist in the
 fetched active Screen list and belong to the Theatre. Invalid assignments are
 reported as `SKIPPED - INVALID SCREEN ASSIGNMENT`.
 
-## Theatre price overrides
+## Screen pricing
+
+Every schedulable physical Screen requires an explicit entry keyed by Screen
+id:
+
+```json
+"screen_pricing": {
+  "6a9893913917c3c0d62f96c5": {
+    "ticketPrice": 175,
+    "ticketPricing": {
+      "STANDARD": 175,
+      "RECLINER": 300
+    }
+  }
+}
+```
+
+`ticketPrice` remains the required compatibility fallback. `ticketPricing`
+must contain a positive price for every active physical category on the
+Screen. `STANDARD`, `PREMIUM`, and `RECLINER` are supported. A missing or
+non-positive category skips the Screen as `SCREEN_PRICING_INCOMPLETE`; an
+unsupported active category is also rejected. Configured categories absent
+from the physical layout are omitted from the Show payload.
+
+The checked-in ₹175 Standard and ₹300 Recliner values are explicit demo
+scheduler configuration, not prices inferred from historical Shows or a
+production pricing policy.
+
+Dry-run rows display capacity, active Seat count, seat-type distribution,
+fallback price, and outgoing category pricing before any Show is created.
+
+## Legacy theatre price overrides
 
 You can override price by theatre id or exact theatre name:
 
@@ -173,7 +242,9 @@ You can override price by theatre id or exact theatre name:
 ```
 
 Legacy `totalSeats` defaults remain in config for older data compatibility, but
-new Screen-associated scheduler payloads do not send `totalSeats`.
+new Screen-associated scheduler payloads do not send `totalSeats`. Theatre and
+global defaults remain available for legacy configuration compatibility; they
+do not substitute for missing `screen_pricing` on physical Shows.
 
 ## Cleanup behavior
 
